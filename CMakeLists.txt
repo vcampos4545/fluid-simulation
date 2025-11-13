@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
-project(SmokeSimulation)
+project(FluidSimulation)
 
 # Set C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -32,10 +32,10 @@ find_package(OpenGL REQUIRED)
 find_package(glm REQUIRED)
 
 # Add executable
-add_executable(smoke_simulation src/main.cpp src/Shader.cpp src/FluidSolver.cpp)
+add_executable(fluid_simulation src/main.cpp src/Shader.cpp src/FluidSolver.cpp)
 
 # Link libraries
-target_link_libraries(smoke_simulation
+target_link_libraries(fluid_simulation
     GLEW::GLEW
     glfw
     ${OPENGL_LIBRARIES}
@@ -44,7 +44,7 @@ target_link_libraries(smoke_simulation
 
 # On macOS, we need to link against the CoreFoundation framework
 if (APPLE)
-    target_link_libraries(smoke_simulation "-framework CoreFoundation")
+    target_link_libraries(fluid_simulation "-framework CoreFoundation")
 endif()
 
 # Copy shaders to build directory

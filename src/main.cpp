@@ -15,6 +15,7 @@
 // Screen dimensions
 const unsigned int SCREEN_WIDTH = 800;
 const unsigned int SCREEN_HEIGHT = 600;
+float OBSTACLE_RADIUS = 50;
 
 // Helper function to generate circle vertices
 void createCircleVertices(std::vector<float> &vertices, float centerX, float centerY, float radius, int numSegments)
@@ -143,11 +144,11 @@ void setObstacle(float x, float y, bool reset, Scene &scene)
 void setupScene(Scene &scene, int sceneNr = 0)
 {
   scene.sceneNr = sceneNr;
-  scene.obstacleRadius = 30.0f;
+  scene.obstacleRadius = OBSTACLE_RADIUS;
   scene.overRelaxation = 1.9f;
 
   scene.dt = 1.0f / 60.0f;
-  scene.numIters = 40;
+  scene.numIters = 100;
 
   int res = 100;
 
@@ -238,7 +239,7 @@ void setupScene(Scene &scene, int sceneNr = 0)
     scene.showSmoke = true;
     scene.showStreamlines = false;
     scene.showVelocities = false;
-    scene.obstacleRadius = 30.0f;
+    scene.obstacleRadius = OBSTACLE_RADIUS;
   }
 }
 
@@ -492,8 +493,10 @@ GLFWwindow *initGUI(int screenWidth = 800, int screenHeight = 600)
     return nullptr; // Changed from -1
   }
 
-  // Configure viewport
-  glViewport(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT);
+  // Configure viewport using actual framebuffer size (handles high-DPI displays)
+  int framebufferWidth, framebufferHeight;
+  glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
+  glViewport(0, 0, framebufferWidth, framebufferHeight);
   glEnable(GL_BLEND);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
@@ -509,10 +512,10 @@ int main()
   glfwSetCursorPosCallback(window, cursor_position_callback);
 
   // Load texture shader
-  Shader textureShader("shaders/texture.vs", "shaders/texture.fs");
+  Shader textureShader("shaders/texture.vert", "shaders/texture.frag");
 
   // Load circle shader for obstacle
-  Shader circleShader("shaders/grid.vs", "shaders/circle.fs");
+  Shader circleShader("shaders/circle.vert", "shaders/circle.frag");
 
   // Setup fullscreen quad
   float quadVertices[] = {
