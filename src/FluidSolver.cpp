@@ -91,14 +91,14 @@ void FluidSolver::extrapolate()
   }
 }
 
-float FluidSolver::sampleField(int x, int y, FieldType fieldType)
+float FluidSolver::sampleField(float x, float y, FieldType fieldType)
 {
   int n = numY;
   float h1 = 1.0f / h;
   float h2 = 0.5f * h;
 
-  x = std::max(std::min(x, (int)(numX * h)), (int)h);
-  y = std::max(std::min(y, (int)(numY * h)), (int)h);
+  x = std::max(std::min(x, numX * h), h);
+  y = std::max(std::min(y, numY * h), h);
 
   float dx = 0.0f;
   float dy = 0.0f;
@@ -117,6 +117,11 @@ float FluidSolver::sampleField(int x, int y, FieldType fieldType)
     break;
   case FieldType::S_FIELD:
     f = &m;
+    dx = h2;
+    dy = h2;
+    break;
+  case FieldType::P_FIELD:
+    f = &p;
     dx = h2;
     dy = h2;
     break;
@@ -238,7 +243,7 @@ void FluidSolver::simulate(float dt, float gravity, int numIters, float overRela
 {
   integrate(dt, gravity);
 
-  p.resize(numCells, 0.0f);
+  std::fill(p.begin(), p.end(), 0.0f);
   solveIncompressibility(numIters, dt, overRelaxation);
 
   extrapolate();

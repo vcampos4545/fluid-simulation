@@ -4,7 +4,8 @@ enum class FieldType
 {
   U_FIELD, // Horizontal Velo field
   V_FIELD, // Vertical Velo field
-  S_FIELD  // Smoke field
+  S_FIELD, // Smoke field
+  P_FIELD  // Pressure field
 };
 
 class FluidSolver
@@ -31,7 +32,7 @@ public:
   void integrate(float dt, float gravity);                                   // Add gravity to vertical velocities
   void solveIncompressibility(int numIters, float dt, float overRelaxation); // Solve for incompressibility
   void extrapolate();                                                        // Extrapolate velocities to boundaries
-  float sampleField(int x, int y, FieldType fieldType);                     // Sample field value at position
+  float sampleField(float x, float y, FieldType fieldType);                 // Sample field value at position
   float avgU(int i, int j);                                                  // Average horizontal velocity at cell
   float avgV(int i, int j);                                                  // Average vertical velocity at cell
   void advectVel(float dt);                                                  // Advect velocity field

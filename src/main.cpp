@@ -1,118 +1,251 @@
-#include <GL/glew.h>
-#include <GLFW/glfw3.h>
-#include <iostream>
-#include <vector>
-#include <algorithm>
-#include <cmath>
-
-#include <glm/glm.hpp>
-#include <glm/gtc/matrix_transform.hpp>
-#include <glm/gtc/type_ptr.hpp>
-
-#include "Shader.h"
+// Real-time smoke/fluid simulation, rendered with VGL.
+// Simulation and scene setup are a port of Matthias Muller's "Euler Fluid"
+// reference (fluid_sim_mac.html / Ten Minute Physics), adapted to VGL's
+// Renderer2D scalar-field + batched-line/point rendering.
+#include <vgl/vgl.h>
 #include "FluidSolver.h"
 
-// Screen dimensions
-const unsigned int SCREEN_WIDTH = 800;
-const unsigned int SCREEN_HEIGHT = 600;
-float OBSTACLE_RADIUS = 50;
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <vector>
 
-// Helper function to generate circle vertices
-void createCircleVertices(std::vector<float> &vertices, float centerX, float centerY, float radius, int numSegments)
+enum class ObstacleShape
 {
-  vertices.clear();
-
-  // Center point
-  vertices.push_back(centerX);
-  vertices.push_back(centerY);
-
-  // Circle points
-  for (int i = 0; i <= numSegments; ++i)
-  {
-    float angle = i * (2.0f * 3.14159265359f / numSegments);
-    vertices.push_back(centerX + radius * std::cos(angle));
-    vertices.push_back(centerY + radius * std::sin(angle));
-  }
-}
-
-// Helper function to convert scalar value to scientific color (blue -> cyan -> green -> yellow -> red)
-void getSciColor(float val, float minVal, float maxVal, unsigned char *r, unsigned char *g, unsigned char *b)
-{
-  val = std::min(std::max(val, minVal), maxVal);
-  float d = maxVal - minVal;
-  val = d == 0.0f ? 0.5f : (val - minVal) / d;
-
-  float m = 0.25f;
-  int num = (int)std::floor(val / m);
-  float s = (val - num * m) / m;
-
-  switch (num)
-  {
-  case 0:
-    *r = 0;
-    *g = (unsigned char)(255 * s);
-    *b = 255;
-    break;
-  case 1:
-    *r = 0;
-    *g = 255;
-    *b = (unsigned char)(255 * (1.0f - s));
-    break;
-  case 2:
-    *r = (unsigned char)(255 * s);
-    *g = 255;
-    *b = 0;
-    break;
-  case 3:
-    *r = 255;
-    *g = (unsigned char)(255 * (1.0f - s));
-    *b = 0;
-    break;
-  default:
-    *r = 255;
-    *g = 0;
-    *b = 0;
-    break;
-  }
-}
+  Circle,
+  Airfoil
+};
 
 struct Scene
 {
-  float gravity;
-  float dt;
-  int numIters;
-  int frameNr;
-  float overRelaxation;
-  float obstacleX;
-  float obstacleY;
-  float obstacleRadius;
-  bool paused;
-  int sceneNr;
-  bool showObstacle;
-  bool showStreamlines;
-  bool showVelocities;
-  bool showPressure;
-  bool showSmoke;
-  FluidSolver *fluid;
+  float gravity = -9.81f;
+  float dt = 1.0f / 60.0f;
+  int numIters = 40;
+  int frameNr = 0;
+  float overRelaxation = 1.9f;
+
+  float obstacleX = 0.0f;
+  float obstacleY = 0.0f;
+  float obstacleRadius = 0.15f; // circle radius, or airfoil chord length
+  ObstacleShape obstacleShape = ObstacleShape::Airfoil;
+  float airfoilAngle = 0.15f;     // angle of attack, radians
+  float airfoilThickness = 0.12f; // NACA00xx thickness ratio (e.g. 0.12 = NACA0012)
+
+  bool paused = false;
+  int sceneNr = 0;
+  bool showObstacle = false;
+  bool showStreamlines = false;
+  bool showVelocities = false;
+  bool showPressure = false;
+  bool showSmoke = true;
+  bool showAero = true;
+
+  FluidSolver *fluid = nullptr;
 };
+
+// ----------------------------------------------------------------------
+// NACA 00xx symmetric airfoil geometry
+// ----------------------------------------------------------------------
+
+// Half-thickness of a NACA00xx airfoil at chordwise station xc in [0, 1].
+float airfoilHalfThickness(float xc, float thickness)
+{
+  xc = std::clamp(xc, 0.0f, 1.0f);
+  return 5.0f * thickness *
+         (0.2969f * std::sqrt(xc) - 0.1260f * xc - 0.3516f * xc * xc +
+          0.2843f * xc * xc * xc - 0.1015f * xc * xc * xc * xc);
+}
+
+// `angle` here is the raw chord-direction angle (leading edge -> trailing
+// edge), not the aerodynamic angle of attack. Scene::airfoilAngle is stored
+// in the standard AoA convention (positive = nose up = more lift), which is
+// the negative of this chord-direction angle — callers pass -scene.airfoilAngle.
+//
+// Is world-space point (px,py) inside the airfoil centered at (cx,cy) with
+// the given chord length, chord-direction angle, and thickness ratio?
+bool insideAirfoil(float px, float py, float cx, float cy, float chord, float angle, float thickness)
+{
+  float dx = px - cx;
+  float dy = py - cy;
+  float ca = std::cos(-angle), sa = std::sin(-angle);
+  float lx = dx * ca - dy * sa; // local frame: chord runs along +x
+  float ly = dx * sa + dy * ca;
+  lx += chord * 0.5f; // leading edge at local x = 0
+  if (lx < 0.0f || lx > chord)
+    return false;
+  float halfT = airfoilHalfThickness(lx / chord, thickness) * chord;
+  return std::fabs(ly) < halfT;
+}
+
+std::vector<glm::vec2> airfoilOutline(float cx, float cy, float chord, float angle, float thickness, int n = 40)
+{
+  std::vector<glm::vec2> pts;
+  pts.reserve(2 * n + 2);
+  float ca = std::cos(angle), sa = std::sin(angle);
+  auto toWorld = [&](float lx, float ly)
+  {
+    float wx = lx * ca - ly * sa;
+    float wy = lx * sa + ly * ca;
+    return glm::vec2(cx + wx, cy + wy);
+  };
+  for (int i = 0; i <= n; ++i)
+  { // upper surface, leading -> trailing edge
+    float xc = (float)i / n;
+    pts.push_back(toWorld(xc * chord - chord * 0.5f, airfoilHalfThickness(xc, thickness) * chord));
+  }
+  for (int i = n; i >= 0; --i)
+  { // lower surface, trailing -> leading edge
+    float xc = (float)i / n;
+    pts.push_back(toWorld(xc * chord - chord * 0.5f, -airfoilHalfThickness(xc, thickness) * chord));
+  }
+  return pts;
+}
+
+// ----------------------------------------------------------------------
+// Airfoil aerodynamic metrics — surface pressure integration
+// ----------------------------------------------------------------------
+//
+// Force on the body is F = -∮ p·n̂ dA over the surface (n̂ outward). Since
+// there's no explicit viscosity term in this solver, this captures form
+// (pressure) drag and lift only — no skin-friction drag, so Cd here reads
+// low vs. a real wind-tunnel Cd; numerical dissipation is the only stand-in
+// for viscosity. Cl/Cm are still meaningful for a coarse, real-time picture.
+//
+// Moments are taken about the leading edge and quarter-chord; center of
+// pressure is solved from the standard thin-airfoil relation x_cp = M_le/N
+// (N = force component normal to the chord), which assumes the axial force
+// contributes no moment about points on the chord line. The quarter-chord
+// point is drawn as a fixed reference: for thin symmetric airfoils in
+// potential flow it's the theoretical aerodynamic center (where Cm is ~
+// independent of angle of attack); the true AC would need an AoA sweep,
+// which isn't cheap to do live since each angle needs its own converged flow.
+struct AeroMetrics
+{
+  bool valid = false;
+  float lift = 0.0f;     // net pressure force, world +y (N per unit span)
+  float drag = 0.0f;     // net pressure force, world +x (freestream is +x)
+  float momentLE = 0.0f; // moment about leading edge, +CCW
+  float momentC4 = 0.0f; // moment about quarter-chord
+  glm::vec2 cp{0.0f, 0.0f};
+  bool cpValid = false;
+  float Cl = 0.0f, Cd = 0.0f, Cm_c4 = 0.0f;
+  float Vinf = 0.0f;
+};
+
+AeroMetrics computeAirfoilAero(const Scene &scene)
+{
+  AeroMetrics out;
+  if (scene.obstacleShape != ObstacleShape::Airfoil || !scene.fluid)
+    return out;
+
+  FluidSolver *f = scene.fluid;
+  int n = f->numY;
+  float chord = scene.obstacleRadius;
+  // scene.airfoilAngle is the displayed angle of attack in the standard
+  // aerodynamic convention (positive = leading edge pitched up = more lift).
+  // The chord direction (LE -> TE) for that convention is the negative of
+  // the stored angle — see the comment above insideAirfoil().
+  float angle = -scene.airfoilAngle;
+  glm::vec2 chordDir{std::cos(angle), std::sin(angle)};
+  glm::vec2 normalDir{-chordDir.y, chordDir.x};
+  glm::vec2 center{scene.obstacleX, scene.obstacleY};
+  glm::vec2 leadingEdge = center - chordDir * (chord * 0.5f);
+  glm::vec2 quarterChord = leadingEdge + chordDir * (chord * 0.25f);
+
+  // Free-stream speed: the inlet column (i=1) keeps its inflow velocity for
+  // the lifetime of the scene since its left neighbor is solid (see
+  // solveIncompressibility — sx0=0 there means u[1][j] is never corrected).
+  float vsum = 0.0f;
+  int vcount = 0;
+  for (int j = 1; j < f->numY - 1; ++j)
+  {
+    if (f->s[1 * n + j] != 0.0f)
+    {
+      vsum += f->u[1 * n + j];
+      vcount++;
+    }
+  }
+  out.Vinf = vcount > 0 ? vsum / vcount : 0.0f;
+
+  auto outline = airfoilOutline(center.x, center.y, chord, angle, scene.airfoilThickness, 80);
+  int segCount = (int)outline.size();
+  float probeDist = 1.5f * f->h; // sample just outside the surface, in a fluid cell
+
+  float Fx = 0.0f, Fy = 0.0f, Mle = 0.0f, Mc4 = 0.0f;
+  for (int i = 0; i < segCount; ++i)
+  {
+    glm::vec2 a = outline[i];
+    glm::vec2 b = outline[(i + 1) % segCount];
+    glm::vec2 mid = 0.5f * (a + b);
+    glm::vec2 tangent = b - a;
+    float segLen = glm::length(tangent);
+    if (segLen < 1e-6f)
+      continue;
+    tangent /= segLen;
+    glm::vec2 normal{-tangent.y, tangent.x};
+    if (glm::dot(normal, mid - center) < 0.0f)
+      normal = -normal; // orient outward
+
+    glm::vec2 probe = mid + normal * probeDist;
+    float p = f->sampleField(probe.x, probe.y, FieldType::P_FIELD);
+
+    glm::vec2 dF = -p * normal * segLen;
+    Fx += dF.x;
+    Fy += dF.y;
+
+    glm::vec2 rLE = mid - leadingEdge;
+    Mle += rLE.x * dF.y - rLE.y * dF.x;
+    glm::vec2 rC4 = mid - quarterChord;
+    Mc4 += rC4.x * dF.y - rC4.y * dF.x;
+  }
+
+  out.lift = Fy;
+  out.drag = Fx;
+  out.momentLE = Mle;
+  out.momentC4 = Mc4;
+
+  float N_chord = Fx * normalDir.x + Fy * normalDir.y;
+  if (std::fabs(N_chord) > 1e-6f)
+  {
+    float xcp = Mle / N_chord; // distance from LE along the chord
+    if (xcp > -0.5f * chord && xcp < 1.5f * chord)
+    {
+      out.cp = leadingEdge + chordDir * xcp;
+      out.cpValid = true;
+    }
+  }
+
+  float q = 0.5f * f->density * out.Vinf * out.Vinf;
+  if (q > 1e-6f && chord > 1e-6f)
+  {
+    out.Cl = out.lift / (q * chord);
+    out.Cd = out.drag / (q * chord);
+    out.Cm_c4 = out.momentC4 / (q * chord * chord);
+  }
+
+  out.valid = true;
+  return out;
+}
+
+// ----------------------------------------------------------------------
+// Obstacle placement — stamps the solid mask / smoke / velocity fields
+// ----------------------------------------------------------------------
 
 void setObstacle(float x, float y, bool reset, Scene &scene)
 {
-  float vx = 0.0f;
-  float vy = 0.0f;
-
+  float vx = 0.0f, vy = 0.0f;
   if (!reset)
   {
     vx = (x - scene.obstacleX) / scene.dt;
     vy = (y - scene.obstacleY) / scene.dt;
   }
-
   scene.obstacleX = x;
   scene.obstacleY = y;
-  float r = scene.obstacleRadius;
+
   FluidSolver *f = scene.fluid;
   int n = f->numY;
-  float cd = std::sqrt(2.0f) * f->h;
+  float r = scene.obstacleRadius;
 
   for (int i = 1; i < f->numX - 2; ++i)
   {
@@ -120,10 +253,14 @@ void setObstacle(float x, float y, bool reset, Scene &scene)
     {
       f->s[i * n + j] = 1.0f;
 
-      float dx = (i + 0.5f) * f->h - x;
-      float dy = (j + 0.5f) * f->h - y;
+      float cx = (i + 0.5f) * f->h;
+      float cy = (j + 0.5f) * f->h;
 
-      if (dx * dx + dy * dy < r * r)
+      bool inside = (scene.obstacleShape == ObstacleShape::Circle)
+                        ? ((cx - x) * (cx - x) + (cy - y) * (cy - y) < r * r)
+                        : insideAirfoil(cx, cy, x, y, r, -scene.airfoilAngle, scene.airfoilThickness);
+
+      if (inside)
       {
         f->s[i * n + j] = 0.0f;
         if (scene.sceneNr == 2)
@@ -141,43 +278,46 @@ void setObstacle(float x, float y, bool reset, Scene &scene)
   scene.showObstacle = true;
 }
 
-void setupScene(Scene &scene, int sceneNr = 0)
+// ----------------------------------------------------------------------
+// Scene setup — ports setupScene() from the reference implementation
+// ----------------------------------------------------------------------
+
+void setupScene(Scene &scene, int sceneNr, float domainWidth, float domainHeight)
 {
   scene.sceneNr = sceneNr;
-  scene.obstacleRadius = OBSTACLE_RADIUS;
   scene.overRelaxation = 1.9f;
-
   scene.dt = 1.0f / 60.0f;
-  scene.numIters = 100;
+  scene.numIters = 40;
+  scene.frameNr = 0;
+  scene.showObstacle = false;
 
-  int res = 100;
-
+  int res = 400;
   if (sceneNr == 0)
     res = 50;
   else if (sceneNr == 3)
     res = 200;
 
-  float h = SCREEN_HEIGHT / res;
-
-  float numX = floor(SCREEN_WIDTH / h);
-  float numY = floor(SCREEN_HEIGHT / h);
-
+  float h = domainHeight / res;
+  int numX = (int)std::floor(domainWidth / h);
+  int numY = (int)std::floor(domainHeight / h);
   float density = 1000.0f;
 
+  delete scene.fluid;
   scene.fluid = new FluidSolver(density, numX, numY, h);
   FluidSolver *f = scene.fluid;
   int n = f->numY;
 
   if (sceneNr == 0)
   {
-    // make walls solid
+    // Tank
+    scene.obstacleRadius = 0.15f;
     for (int i = 0; i < f->numX; ++i)
     {
       for (int j = 0; j < f->numY; ++j)
       {
-        float s = 1.0f; // fluid
+        float s = 1.0f;
         if (i == 0 || i == f->numX - 1 || j == 0)
-          s = 0.0f; // solid
+          s = 0.0f;
         f->s[i * n + j] = s;
       }
     }
@@ -188,36 +328,32 @@ void setupScene(Scene &scene, int sceneNr = 0)
     scene.showVelocities = false;
   }
   else if (sceneNr == 1 || sceneNr == 3)
-  { // vortex shedding
-
-    // init velocity left to right
-    float inVel = 2.0f;
+  {
+    // Wind tunnel / hires wind tunnel — vortex shedding
+    scene.obstacleRadius = 0.15f;
+    float inVel = 1.0f;
     for (int i = 0; i < f->numX; ++i)
     {
       for (int j = 0; j < f->numY; ++j)
       {
-        float s = 1.0f; // fluid
+        float s = 1.0f;
         if (i == 0 || j == 0 || j == f->numY - 1)
-          s = 0.0f; // solid
+          s = 0.0f;
         f->s[i * n + j] = s;
-
         if (i == 1)
-        {
           f->u[i * n + j] = inVel;
-        }
       }
     }
 
-    float pipeH = 0.1 * f->numY;
-    float minJ = floor(0.5 * f->numY - 0.5 * pipeH);
-    float maxJ = floor(0.5 * f->numY + 0.5 * pipeH);
-
+    int pipeH = (int)(0.1f * f->numY);
+    int minJ = (int)std::floor(0.5f * f->numY - 0.5f * pipeH);
+    int maxJ = (int)std::floor(0.5f * f->numY + 0.5f * pipeH);
     for (int j = minJ; j < maxJ; ++j)
-      f->m[j] = 0.0;
+      f->m[j] = 0.0f;
 
-    setObstacle(200.0f, 300.0f, true, scene);
+    setObstacle(domainWidth * 0.4f, domainHeight * 0.5f, true, scene);
 
-    scene.gravity = 0.0;
+    scene.gravity = 0.0f;
     scene.showPressure = false;
     scene.showSmoke = true;
     scene.showStreamlines = false;
@@ -225,357 +361,270 @@ void setupScene(Scene &scene, int sceneNr = 0)
 
     if (sceneNr == 3)
     {
-      scene.dt = 1.0 / 120.0;
+      scene.dt = 1.0f / 120.0f;
       scene.numIters = 100;
       scene.showPressure = true;
     }
   }
   else if (sceneNr == 2)
-  { // paint
-
-    scene.gravity = 0.0;
-    scene.overRelaxation = 1.0;
+  {
+    // Paint
+    scene.obstacleRadius = 0.1f;
+    scene.gravity = 0.0f;
+    scene.overRelaxation = 1.0f;
     scene.showPressure = false;
     scene.showSmoke = true;
     scene.showStreamlines = false;
     scene.showVelocities = false;
-    scene.obstacleRadius = OBSTACLE_RADIUS;
   }
-}
-
-Scene scene = {
-    .gravity = -9.81f,
-    .dt = 1.0f / 120.0f,
-    .numIters = 100,
-    .frameNr = 0,
-    .overRelaxation = 1.9f,
-    .obstacleX = 0.0f,
-    .obstacleY = 0.0f,
-    .obstacleRadius = 30.0f,
-    .paused = false,
-    .sceneNr = 0,
-    .showObstacle = false,
-    .showStreamlines = false,
-    .showVelocities = false,
-    .showPressure = false,
-    .showSmoke = true,
-    .fluid = nullptr};
-
-// Mouse interaction state
-bool mouseDown = false;
-
-// Mouse button callback
-void mouse_button_callback(GLFWwindow *window, int button, int action, int mods)
-{
-  if (button == GLFW_MOUSE_BUTTON_LEFT)
-  {
-    if (action == GLFW_PRESS)
-    {
-      mouseDown = true;
-
-      // Get mouse position
-      double xpos, ypos;
-      glfwGetCursorPos(window, &xpos, &ypos);
-
-      // Convert screen coordinates to simulation coordinates
-      FluidSolver *f = scene.fluid;
-      float domainWidth = f->numX * f->h;
-      float domainHeight = f->numY * f->h;
-
-      float simX = (xpos / SCREEN_WIDTH) * domainWidth;
-      float simY = ((SCREEN_HEIGHT - ypos) / SCREEN_HEIGHT) * domainHeight;
-
-      setObstacle(simX, simY, true, scene);
-    }
-    else if (action == GLFW_RELEASE)
-    {
-      mouseDown = false;
-    }
-  }
-}
-
-// Mouse motion callback
-void cursor_position_callback(GLFWwindow *window, double xpos, double ypos)
-{
-  if (mouseDown)
-  {
-    // Convert screen coordinates to simulation coordinates
-    FluidSolver *f = scene.fluid;
-    float domainWidth = f->numX * f->h;
-    float domainHeight = f->numY * f->h;
-
-    float simX = (xpos / SCREEN_WIDTH) * domainWidth;
-    float simY = ((SCREEN_HEIGHT - ypos) / SCREEN_HEIGHT) * domainHeight;
-
-    setObstacle(simX, simY, false, scene);
-  }
-}
-
-void simulate()
-{
-  if (!scene.paused)
-  {
-    scene.fluid->simulate(scene.dt, scene.gravity, scene.numIters, scene.overRelaxation);
-    scene.frameNr++;
-  }
-}
-
-void draw(GLFWwindow *window, unsigned int textureID, unsigned int quadVAO, Shader &textureShader,
-          unsigned int circleVAO, unsigned int circleVBO, Shader &circleShader, glm::mat4 &projection)
-{
-  // Clear the screen
-  glClearColor(0.1f, 0.1f, 0.1f, 1.0f);
-  glClear(GL_COLOR_BUFFER_BIT);
-
-  FluidSolver *f = scene.fluid;
-  int n = f->numY;
-  float cellScale = 1.1f;
-  float h = f->h;
-
-  // Get min and max pressure
-  float minP = f->p[0];
-  float maxP = f->p[0];
-  for (int i = 0; i < f->numCells; ++i)
-  {
-    minP = std::min(minP, f->p[i]);
-    maxP = std::max(maxP, f->p[i]);
-  }
-
-  // Create pixel buffer for texture
-  std::vector<unsigned char> pixels(f->numX * f->numY * 4);
-
-  // Fill pixel data
-  for (int i = 0; i < f->numX; ++i)
-  {
-    for (int j = 0; j < f->numY; ++j)
-    {
-      unsigned char r = 255, g = 255, b = 255, a = 255;
-
-      if (scene.showPressure)
-      {
-        float p = f->p[i * n + j];
-        float s = f->m[i * n + j];
-        getSciColor(p, minP, maxP, &r, &g, &b);
-
-        if (scene.showSmoke)
-        {
-          r = std::max(0, (int)(r - 255 * s));
-          g = std::max(0, (int)(g - 255 * s));
-          b = std::max(0, (int)(b - 255 * s));
-        }
-      }
-      else if (scene.showSmoke)
-      {
-        float s = f->m[i * n + j];
-        r = (unsigned char)(255 * s);
-        g = (unsigned char)(255 * s);
-        b = (unsigned char)(255 * s);
-
-        if (scene.sceneNr == 2)
-        {
-          getSciColor(s, 0.0f, 1.0f, &r, &g, &b);
-        }
-      }
-      else if (f->s[i * n + j] == 0.0f)
-      {
-        // Solid cells: show as dark gray if it's an obstacle, black if boundary
-        if (scene.showObstacle && i > 0 && i < f->numX - 1 && j > 0 && j < f->numY - 1)
-        {
-          r = 64; // Gray obstacle
-          g = 64;
-          b = 64;
-        }
-        else
-        {
-          r = 0; // Black boundary
-          g = 0;
-          b = 0;
-        }
-      }
-
-      // Store pixel (OpenGL and fluid sim both use bottom-left origin, no flip needed)
-      int idx = (j * f->numX + i) * 4;
-      pixels[idx + 0] = r;
-      pixels[idx + 1] = g;
-      pixels[idx + 2] = b;
-      pixels[idx + 3] = a;
-    }
-  }
-
-  // Upload texture
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, textureID);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, f->numX, f->numY, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-
-  // Draw textured quad
-  textureShader.use();
-  textureShader.setInt("fluidTexture", 0);
-  glBindVertexArray(quadVAO);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-  glBindVertexArray(0);
-
-  // Draw obstacle circle if visible
-  if (scene.showObstacle)
-  {
-    // Calculate domain size
-    float domainWidth = f->numX * f->h;
-    float domainHeight = f->numY * f->h;
-
-    // Map from simulation coordinates to screen coordinates
-    float screenX = (scene.obstacleX / domainWidth) * SCREEN_WIDTH;
-    float screenY = (scene.obstacleY / domainHeight) * SCREEN_HEIGHT;
-
-    // Calculate radius in screen space
-    float r = scene.obstacleRadius + f->h;
-    float screenRadius = (r / domainHeight) * SCREEN_HEIGHT;
-
-    // Generate circle vertices
-    std::vector<float> circleVertices;
-    createCircleVertices(circleVertices, screenX, screenY, screenRadius, 32);
-
-    // Upload vertices
-    glBindBuffer(GL_ARRAY_BUFFER, circleVBO);
-    glBufferData(GL_ARRAY_BUFFER, circleVertices.size() * sizeof(float), circleVertices.data(), GL_DYNAMIC_DRAW);
-
-    // Draw filled circle
-    circleShader.use();
-    circleShader.setMat4("projection", projection);
-
-    // Set obstacle color (dark gray for smoke mode, or based on pressure)
-    if (scene.showPressure)
-      circleShader.setVec3("color", glm::vec3(0.0f, 0.0f, 0.0f));
-    else
-      circleShader.setVec3("color", glm::vec3(0.7f, 0.7f, 0.7f));
-
-    glBindVertexArray(circleVAO);
-    glDrawArrays(GL_TRIANGLE_FAN, 0, circleVertices.size() / 2);
-    glBindVertexArray(0);
-  }
-
-  // Swap front and back buffers
-  glfwSwapBuffers(window);
-
-  // Poll for and process events
-  glfwPollEvents();
-}
-
-GLFWwindow *initGUI(int screenWidth = 800, int screenHeight = 600)
-{
-  // Initialize GLFW
-  if (!glfwInit())
-  {
-    std::cerr << "Failed to initialize GLFW" << std::endl;
-    return nullptr; // Changed from -1
-  }
-
-  // Configure GLFW for OpenGL 3.3 Core Profile
-  glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-  glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-  glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-  glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE); // Required on macOS
-
-  // Create a windowed mode window and its OpenGL context
-  GLFWwindow *window = glfwCreateWindow(SCREEN_WIDTH, SCREEN_HEIGHT, "Smoke Simulation", NULL, NULL);
-  if (!window)
-  {
-    std::cerr << "Failed to create GLFW window" << std::endl;
-    glfwTerminate();
-    return nullptr; // Changed from -1
-  }
-
-  // Make the window's context current
-  glfwMakeContextCurrent(window);
-
-  // Initialize GLEW
-  if (glewInit() != GLEW_OK)
-  {
-    std::cerr << "Failed to initialize GLEW" << std::endl;
-    return nullptr; // Changed from -1
-  }
-
-  // Configure viewport using actual framebuffer size (handles high-DPI displays)
-  int framebufferWidth, framebufferHeight;
-  glfwGetFramebufferSize(window, &framebufferWidth, &framebufferHeight);
-  glViewport(0, 0, framebufferWidth, framebufferHeight);
-  glEnable(GL_BLEND);
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-  return window; // Added missing semicolon
 }
 
 int main()
 {
-  GLFWwindow *window = initGUI();
+  GUI gui(900, 700, "Smoke Simulation");
+  glfwSwapInterval(1);
+  Renderer2D renderer(gui);
 
-  // Register mouse callbacks
-  glfwSetMouseButtonCallback(window, mouse_button_callback);
-  glfwSetCursorPosCallback(window, cursor_position_callback);
+  float domainHeight = 1.0f;
+  float domainWidth = domainHeight * renderer.getAspect();
+  renderer.camera.setCenter({domainWidth * 0.5f, domainHeight * 0.5f}).setViewHeight(domainHeight * 1.1f);
 
-  // Load texture shader
-  Shader textureShader("shaders/texture.vert", "shaders/texture.frag");
+  Scene scene;
+  setupScene(scene, 1, domainWidth, domainHeight);
 
-  // Load circle shader for obstacle
-  Shader circleShader("shaders/circle.vert", "shaders/circle.frag");
+  std::cout << "Controls:\n"
+            << "  1/2/3/4  Wind Tunnel / Hires Tunnel / Tank / Paint\n"
+            << "  Left drag  move obstacle\n"
+            << "  A  toggle circle/airfoil obstacle    [ ]  airfoil angle of attack\n"
+            << "  V  velocities   L  streamlines   G  pressure   K  smoke   O  overrelax\n"
+            << "  C  toggle aero overlay (Cl/Cd/Cm, center of pressure, force vectors)\n"
+            << "  P  pause   N  step one frame while paused\n";
 
-  // Setup fullscreen quad
-  float quadVertices[] = {
-      // positions   // texCoords
-      -1.0f, 1.0f, 0.0f, 1.0f,
-      -1.0f, -1.0f, 0.0f, 0.0f,
-      1.0f, 1.0f, 1.0f, 1.0f,
-      1.0f, -1.0f, 1.0f, 0.0f};
+  std::vector<float> fieldBuf, maskBuf;
+  DataTexture fieldTex, maskTex;
 
-  unsigned int quadVAO, quadVBO;
-  glGenVertexArrays(1, &quadVAO);
-  glGenBuffers(1, &quadVBO);
-  glBindVertexArray(quadVAO);
-  glBindBuffer(GL_ARRAY_BUFFER, quadVBO);
-  glBufferData(GL_ARRAY_BUFFER, sizeof(quadVertices), quadVertices, GL_STATIC_DRAW);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
-  glEnableVertexAttribArray(1);
+  bool mouseDown = false;
 
-  // Create texture
-  unsigned int textureID;
-  glGenTextures(1, &textureID);
-  glBindTexture(GL_TEXTURE_2D, textureID);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-
-  // Setup circle VAO/VBO for obstacle
-  unsigned int circleVAO, circleVBO;
-  glGenVertexArrays(1, &circleVAO);
-  glGenBuffers(1, &circleVBO);
-  glBindVertexArray(circleVAO);
-  glBindBuffer(GL_ARRAY_BUFFER, circleVBO);
-  glBufferData(GL_ARRAY_BUFFER, 0, NULL, GL_DYNAMIC_DRAW);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float), (void *)0);
-  glEnableVertexAttribArray(0);
-  glBindVertexArray(0);
-
-  // Projection matrix for 2D rendering
-  glm::mat4 projection = glm::ortho(0.0f, (float)SCREEN_WIDTH, 0.0f, (float)SCREEN_HEIGHT);
-
-  setupScene(scene, 1);
-
-  // Loop until the user closes the window
-  while (!glfwWindowShouldClose(window))
+  while (!gui.shouldClose())
   {
-    simulate();
-    draw(window, textureID, quadVAO, textureShader, circleVAO, circleVBO, circleShader, projection);
+    // ---- input ----
+    if (gui.isKeyJustPressed(GLFW_KEY_1))
+      setupScene(scene, 1, domainWidth, domainHeight);
+    if (gui.isKeyJustPressed(GLFW_KEY_2))
+      setupScene(scene, 3, domainWidth, domainHeight);
+    if (gui.isKeyJustPressed(GLFW_KEY_3))
+      setupScene(scene, 0, domainWidth, domainHeight);
+    if (gui.isKeyJustPressed(GLFW_KEY_4))
+      setupScene(scene, 2, domainWidth, domainHeight);
+
+    if (gui.isKeyJustPressed(GLFW_KEY_P))
+      scene.paused = !scene.paused;
+    if (gui.isKeyJustPressed(GLFW_KEY_N))
+    {
+      scene.paused = false;
+      scene.fluid->simulate(scene.dt, scene.gravity, scene.numIters, scene.overRelaxation);
+      scene.frameNr++;
+      scene.paused = true;
+    }
+
+    if (gui.isKeyJustPressed(GLFW_KEY_V))
+      scene.showVelocities = !scene.showVelocities;
+    if (gui.isKeyJustPressed(GLFW_KEY_L))
+      scene.showStreamlines = !scene.showStreamlines;
+    if (gui.isKeyJustPressed(GLFW_KEY_G))
+      scene.showPressure = !scene.showPressure;
+    if (gui.isKeyJustPressed(GLFW_KEY_K))
+      scene.showSmoke = !scene.showSmoke;
+    if (gui.isKeyJustPressed(GLFW_KEY_O))
+      scene.overRelaxation = (scene.overRelaxation == 1.0f) ? 1.9f : 1.0f;
+    if (gui.isKeyJustPressed(GLFW_KEY_C))
+      scene.showAero = !scene.showAero;
+
+    bool obstacleGeometryDirty = false;
+    if (gui.isKeyJustPressed(GLFW_KEY_A))
+    {
+      scene.obstacleShape = (scene.obstacleShape == ObstacleShape::Circle) ? ObstacleShape::Airfoil : ObstacleShape::Circle;
+      obstacleGeometryDirty = true;
+    }
+    if (gui.isKeyPressed(GLFW_KEY_LEFT_BRACKET))
+    {
+      scene.airfoilAngle -= 0.02f;
+      obstacleGeometryDirty = true;
+    }
+    if (gui.isKeyPressed(GLFW_KEY_RIGHT_BRACKET))
+    {
+      scene.airfoilAngle += 0.02f;
+      obstacleGeometryDirty = true;
+    }
+    // Re-stamp the solid mask so it reflects the new shape/angle immediately
+    // (otherwise it's stale until the next mouse drag).
+    if (obstacleGeometryDirty)
+      setObstacle(scene.obstacleX, scene.obstacleY, true, scene);
+
+    glm::vec2 worldMouse = renderer.screenToWorld(gui.getMousePosition());
+    if (gui.isMouseButtonJustPressed(GLFW_MOUSE_BUTTON_LEFT))
+    {
+      mouseDown = true;
+      setObstacle(worldMouse.x, worldMouse.y, true, scene);
+    }
+    else if (mouseDown && gui.isMouseButtonPressed(GLFW_MOUSE_BUTTON_LEFT))
+    {
+      setObstacle(worldMouse.x, worldMouse.y, false, scene);
+    }
+    if (gui.isMouseButtonJustReleased(GLFW_MOUSE_BUTTON_LEFT))
+      mouseDown = false;
+
+    // ---- simulate ----
+    if (!scene.paused)
+    {
+      scene.fluid->simulate(scene.dt, scene.gravity, scene.numIters, scene.overRelaxation);
+      scene.frameNr++;
+    }
+
+    AeroMetrics aero = computeAirfoilAero(scene);
+    if (scene.showAero && aero.valid && scene.frameNr % 30 == 0)
+    {
+      std::cout << std::fixed << std::setprecision(3)
+                << "AoA=" << glm::degrees(scene.airfoilAngle) << "deg"
+                << "  Cl=" << aero.Cl << "  Cd=" << aero.Cd << "  Cm_c/4=" << aero.Cm_c4
+                << "  L/D=" << (std::fabs(aero.Cd) > 1e-6f ? aero.Cl / aero.Cd : 0.0f)
+                << "  Vinf=" << aero.Vinf << "m/s"
+                << (aero.cpValid ? "" : "  [CP undefined: normal force ~0]") << "\n";
+    }
+
+    // ---- draw ----
+    renderer.beginFrame({0.1f, 0.1f, 0.1f});
+
+    FluidSolver *f = scene.fluid;
+    int n = f->numY;
+    glm::vec2 fieldOrigin{0.0f, 0.0f};
+    glm::vec2 fieldSize{f->numX * f->h, f->numY * f->h};
+
+    maskBuf.assign((size_t)f->numX * f->numY, 0.0f);
+    for (int i = 0; i < f->numX; ++i)
+      for (int j = 0; j < f->numY; ++j)
+        maskBuf[(size_t)j * f->numX + i] = 1.0f - f->s[i * n + j];
+    maskTex.uploadR32F(maskBuf.data(), f->numX, f->numY);
+
+    if (scene.showPressure)
+    {
+      float minP = f->p[0], maxP = f->p[0];
+      for (float pv : f->p)
+      {
+        minP = std::min(minP, pv);
+        maxP = std::max(maxP, pv);
+      }
+      fieldBuf.assign((size_t)f->numX * f->numY, 0.0f);
+      for (int i = 0; i < f->numX; ++i)
+        for (int j = 0; j < f->numY; ++j)
+          fieldBuf[(size_t)j * f->numX + i] = f->p[i * n + j];
+      fieldTex.uploadR32F(fieldBuf.data(), f->numX, f->numY);
+      renderer.drawScalarField(fieldTex, fieldOrigin, fieldSize, minP, maxP, Colormap::Jet, &maskTex);
+    }
+    else if (scene.showSmoke)
+    {
+      fieldBuf.assign((size_t)f->numX * f->numY, 0.0f);
+      for (int i = 0; i < f->numX; ++i)
+        for (int j = 0; j < f->numY; ++j)
+          fieldBuf[(size_t)j * f->numX + i] = f->m[i * n + j];
+      fieldTex.uploadR32F(fieldBuf.data(), f->numX, f->numY);
+      Colormap map = (scene.sceneNr == 2) ? Colormap::Jet : Colormap::Grayscale;
+      renderer.drawScalarField(fieldTex, fieldOrigin, fieldSize, 0.0f, 1.0f, map, &maskTex);
+    }
+    else
+    {
+      renderer.drawScalarField(maskTex, fieldOrigin, fieldSize, 0.0f, 1.0f, Colormap::Grayscale);
+    }
+
+    if (scene.showVelocities)
+    {
+      glm::vec3 color{0.0f, 0.0f, 0.0f};
+      float scale = 0.02f;
+      for (int i = 0; i < f->numX; ++i)
+      {
+        for (int j = 0; j < f->numY; ++j)
+        {
+          float u = f->u[i * n + j];
+          float v = f->v[i * n + j];
+
+          float x0 = i * f->h;
+          float x1 = i * f->h + u * scale;
+          float y = (j + 0.5f) * f->h;
+          renderer.drawLine({x0, y}, {x1, y}, color);
+
+          float x = (i + 0.5f) * f->h;
+          float y0 = j * f->h;
+          float y1 = j * f->h + v * scale;
+          renderer.drawLine({x, y0}, {x, y1}, color);
+        }
+      }
+    }
+
+    if (scene.showStreamlines)
+    {
+      glm::vec3 color{0.0f, 0.0f, 0.0f};
+      int numSegs = 15;
+      for (int i = 1; i < f->numX - 1; i += 5)
+      {
+        for (int j = 1; j < f->numY - 1; j += 5)
+        {
+          float x = (i + 0.5f) * f->h;
+          float y = (j + 0.5f) * f->h;
+          std::vector<glm::vec2> pts{{x, y}};
+          for (int s = 0; s < numSegs; ++s)
+          {
+            float u = f->sampleField(x, y, FieldType::U_FIELD);
+            float v = f->sampleField(x, y, FieldType::V_FIELD);
+            x += u * 0.01f;
+            y += v * 0.01f;
+            if (x > f->numX * f->h)
+              break;
+            pts.push_back({x, y});
+          }
+          renderer.drawPolyline(pts, color);
+        }
+      }
+    }
+
+    if (scene.showObstacle)
+    {
+      glm::vec3 color = scene.showPressure ? glm::vec3(0.0f, 0.0f, 0.0f) : glm::vec3(0.85f, 0.85f, 0.85f);
+      if (scene.obstacleShape == ObstacleShape::Circle)
+      {
+        renderer.drawCircleOutline({scene.obstacleX, scene.obstacleY}, scene.obstacleRadius + f->h, color, 2.0f);
+      }
+      else
+      {
+        auto outline = airfoilOutline(scene.obstacleX, scene.obstacleY, scene.obstacleRadius, -scene.airfoilAngle, scene.airfoilThickness);
+        renderer.drawPolyline(outline, color, 2.0f, true);
+      }
+    }
+
+    if (scene.showAero && scene.obstacleShape == ObstacleShape::Airfoil && aero.valid)
+    {
+      glm::vec2 chordDir{std::cos(-scene.airfoilAngle), std::sin(-scene.airfoilAngle)};
+      glm::vec2 leadingEdge{scene.obstacleX - chordDir.x * scene.obstacleRadius * 0.5f,
+                            scene.obstacleY - chordDir.y * scene.obstacleRadius * 0.5f};
+      glm::vec2 quarterChord = leadingEdge + chordDir * (scene.obstacleRadius * 0.25f);
+
+      // Quarter-chord: theoretical aerodynamic center for a thin symmetric
+      // airfoil (fixed reference, not solved from the live flow).
+      renderer.addPoint(quarterChord, 0.008f, {0.3f, 0.6f, 1.0f});
+
+      if (aero.cpValid)
+      {
+        renderer.addPoint(aero.cp, 0.012f, {1.0f, 0.85f, 0.1f});
+
+        float maxForce = std::max(1e-3f, std::max(std::fabs(aero.lift), std::fabs(aero.drag)));
+        float vecScale = 0.08f / maxForce;
+        renderer.drawArrow(aero.cp, aero.cp + glm::vec2(0.0f, aero.lift) * vecScale, {0.2f, 1.0f, 0.3f}, 2.0f);
+        renderer.drawArrow(aero.cp, aero.cp + glm::vec2(aero.drag, 0.0f) * vecScale, {1.0f, 0.3f, 0.2f}, 2.0f);
+      }
+    }
+
+    renderer.endFrame();
   }
 
-  // Cleanup
-  glDeleteVertexArrays(1, &quadVAO);
-  glDeleteBuffers(1, &quadVBO);
-  glDeleteVertexArrays(1, &circleVAO);
-  glDeleteBuffers(1, &circleVBO);
-  glDeleteTextures(1, &textureID);
   delete scene.fluid;
-
-  glfwTerminate();
   return 0;
 }

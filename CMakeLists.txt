@@ -1,8 +1,8 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.16)
 project(FluidSimulation)
 
 # Set C++ standard
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
 # Enable optimizations
@@ -19,33 +19,23 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
   endif()
 endif()
 
-# Find GLEW
-find_package(GLEW REQUIRED)
-
-# Find GLFW
-find_package(glfw3 REQUIRED)
-
-# Find OpenGL
-find_package(OpenGL REQUIRED)
-
-# Find GLM
-find_package(glm REQUIRED)
+# Pull in VGL (2D/3D OpenGL rendering layer)
+include(FetchContent)
+FetchContent_Declare(
+  vgl
+  GIT_REPOSITORY https://github.com/vcampos4545/VGL.git
+  GIT_TAG main
+)
+set(VGL_BUILD_EXAMPLE OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(vgl)
 
 # Add executable
-add_executable(fluid_simulation src/main.cpp src/Shader.cpp src/FluidSolver.cpp)
+add_executable(smoke_simulation src/main.cpp src/FluidSolver.cpp)
 
 # Link libraries
-target_link_libraries(fluid_simulation
-    GLEW::GLEW
-    glfw
-    ${OPENGL_LIBRARIES}
-    glm::glm
-)
+target_link_libraries(smoke_simulation vgl)
 
 # On macOS, we need to link against the CoreFoundation framework
 if (APPLE)
-    target_link_libraries(fluid_simulation "-framework CoreFoundation")
+    target_link_libraries(smoke_simulation "-framework CoreFoundation")
 endif()
-
-# Copy shaders to build directory
-file(COPY shaders DESTINATION ${CMAKE_BINARY_DIR})
